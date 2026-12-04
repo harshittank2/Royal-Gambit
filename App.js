@@ -8,6 +8,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
 import Stockfish from 'dawikk-stockfish';
+import { BAD_CLASSES, CLASS_META, KEY_CLASSES, blendHex, buildBookIndex, buildPlies, classifyGame, engineResultToEval, formatEval, formatSanLine, terminalEval, uciLineToSan, uciToSan, whiteWinPercent } from './reviewLogic';
+import { AnalysisProgress, BoardOverlay, EvalBar, EvalGraph, PlayerBar, ReviewControls, ReviewCoach, ReviewMoveList, ReviewSummary } from './ReviewComponents';
 
 const COLORS = {
   bg: '#081A14', panel: '#10271D', panel2: '#193629', line: '#2B4B3A',
@@ -49,6 +51,8 @@ function buildOpeningLessons(opening) {
     return { san: move ? move.san : san, title: tips[index % tips.length], body: opening.idea };
   });
 }
+
+const BOOK_INDEX = buildBookIndex(OPENINGS);
 
 const VALUES = { p: 100, n: 320, b: 335, r: 500, q: 900, k: 20000 };
 const freshGame = () => new Chess();
@@ -167,11 +171,14 @@ async function ensureLocalEngineReady() {
   return localEngineInit;
 }
 
-async function analyzeLocalFen(fen, depth) {
+// All scores are returned from WHITE's point of view (pawns for `evaluation`, mate
+// distance positive when White mates). `lines` holds one entry per MultiPV line.
+async function analyzeLocalFen(fen, depth, multipv = 1) {
   localEngineQueue = localEngineQueue.catch(() => {}).then(async () => {
     await ensureLocalEngineReady();
     return new Promise(async (resolve, reject) => {
-      let latest = { evaluation: 0, mate: null, continuation: '', depth };
+      const sign = (fen.split(' ')[1] || 'w') === 'b' ? -1 : 1; // Stockfish reports from the side to move
+      const lines = {};
       let settled = false;
       const finish = (error, value) => {
         if (settled) return;
@@ -183,22 +190,28 @@ async function analyzeLocalFen(fen, depth) {
       const timer = setTimeout(() => finish(new Error('Local Stockfish analysis timed out')), 45000);
       const unsubscribe = Stockfish.addMessageListener(message => {
         const line = String(message && (message.line || message.message || message)).trim();
-        const d = line.match(/\bdepth\s+(\d+)/i);
         const cp = line.match(/\bscore\s+cp\s+(-?\d+)/i);
         const mate = line.match(/\bscore\s+mate\s+(-?\d+)/i);
-        const pv = line.match(/\bpv\s+(.+)$/i);
-        if (d) latest.depth = Number(d[1]);
-        if (cp) { latest.evaluation = Number(cp[1]) / 100; latest.mate = null; }
-        if (mate) latest.mate = Number(mate[1]);
-        if (pv) latest.continuation = pv[1].trim();
+        if ((cp || mate) && !/\b(lowerbound|upperbound)\b/i.test(line)) {
+          const index = Number((line.match(/\bmultipv\s+(\d+)/i) || [])[1] || 1);
+          const entry = lines[index] || (lines[index] = { evaluation: 0, mate: null, continuation: '', depth });
+          const d = line.match(/\bdepth\s+(\d+)/i);
+          const pv = line.match(/\bpv\s+(.+)$/i);
+          if (d) entry.depth = Number(d[1]);
+          if (cp) { entry.evaluation = sign * Number(cp[1]) / 100; entry.mate = null; }
+          if (mate) entry.mate = sign * Number(mate[1]);
+          if (pv) entry.continuation = pv[1].trim();
+        }
         const best = line.match(/\bbestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)/i);
-        if (best) {
-          const sideToMove = fen.split(' ')[1] || 'w';
-          const whiteEval = sideToMove === 'w' ? latest.evaluation : -latest.evaluation;
-          finish(null, { ...latest, evaluation: whiteEval, bestmove: best[1], engine: 'Local Stockfish' });
+        if (best || /\bbestmove\b/i.test(line)) {
+          // "bestmove (none)" means the position has no legal move: answer at once instead of timing out.
+          const ordered = Object.keys(lines).map(Number).sort((a, b) => a - b).map(key => lines[key]);
+          const primary = ordered[0] || { evaluation: 0, mate: null, continuation: '', depth };
+          finish(null, { ...primary, bestmove: best ? best[1] : '', engine: 'Local Stockfish', lines: ordered });
         }
       });
       try {
+        await Stockfish.sendCommand('setoption name MultiPV value ' + Math.max(1, multipv));
         await sendUciAndWait('isready', 'readyok');
         await Stockfish.sendCommand('position fen ' + fen);
         await Stockfish.sendCommand('go depth ' + depth);
@@ -209,20 +222,21 @@ async function analyzeLocalFen(fen, depth) {
 }
 
 async function analyzeOnlineFen(fen, depth) {
-  const url = 'https://stockfish.online/api/s/v2.php?fen=' + encodeURIComponent(fen) + '&depth=' + depth;
+  // The public API accepts depths up to 15.
+  const url = 'https://stockfish.online/api/s/v2.php?fen=' + encodeURIComponent(fen) + '&depth=' + Math.min(15, depth);
   const response = await fetch(url);
   if (!response.ok) throw new Error('Online Stockfish service unavailable');
   const data = await response.json();
   if (data.success === false) throw new Error(data.error || 'Online Stockfish analysis failed');
   const raw = String(data.bestmove || data.bestMove || '');
   const match = raw.match(/bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)/i) || raw.match(/^([a-h][1-8][a-h][1-8][qrbn]?)/i);
-  return { evaluation: Number(data.evaluation || 0), mate: data.mate, bestmove: match ? match[1] : raw, continuation: data.continuation || '', depth: data.depth || depth, engine: 'Online Stockfish' };
+  return { evaluation: Number(data.evaluation || 0), mate: data.mate, bestmove: match ? match[1] : raw, continuation: data.continuation || '', depth: data.depth || depth, engine: 'Online Stockfish', lines: [] };
 }
 
-async function analyzeFen(fen, depth, mode) {
+async function analyzeFen(fen, depth, mode, multipv = 1) {
   if (mode === 'Online only') return analyzeOnlineFen(fen, depth);
   try {
-    return await analyzeLocalFen(fen, depth);
+    return await analyzeLocalFen(fen, depth, multipv);
   } catch (error) {
     if (mode === 'Local only') throw error;
     return analyzeOnlineFen(fen, depth);
@@ -280,11 +294,17 @@ export default function App() {
   const [pgnText, setPgnText] = useState('');
   const [pgnError, setPgnError] = useState('');
   const [importedGame, setImportedGame] = useState(null);
-  const [pgnAnalysis, setPgnAnalysis] = useState([]);
-  const [showReviewMoves, setShowReviewMoves] = useState(false);
-  const [reviewPhase, setReviewPhase] = useState('idle');
   const [pgnAnalyzing, setPgnAnalyzing] = useState(false);
   const [pgnProgress, setPgnProgress] = useState(0);
+  const [reviewEvals, setReviewEvals] = useState([]);
+  const [reviewPly, setReviewPly] = useState(0);
+  const [reviewFlipped, setReviewFlipped] = useState(false);
+  const [reviewDepth, setReviewDepth] = useState(12);
+  const [bestArrowMode, setBestArrowMode] = useState('auto');
+  const [autoPlay, setAutoPlay] = useState(false);
+  const reviewRunRef = useRef(0);
+  const reviewStopRef = useRef(false);
+  const review = useMemo(() => (importedGame ? classifyGame(importedGame.plies, reviewEvals) : null), [importedGame, reviewEvals]);
   const [boardTheme, setBoardTheme] = useState('Wood');
   const [pieceTheme, setPieceTheme] = useState('Classic');
   const [themesReady, setThemesReady] = useState(false);
@@ -297,7 +317,10 @@ export default function App() {
   const selectedOpening = OPENINGS[openingIndex] || OPENINGS[0];
   const LESSONS = useMemo(() => buildOpeningLessons(selectedOpening), [openingIndex]);
   const currentLesson = LESSONS[lessonIndex] || null;
-  const boardSize = fullScreen && tab === 'Play' ? Math.max(240, Math.min(width - 20, 620)) : Math.min(width - 60, 430);
+  const boardSize = fullScreen && tab === 'Play' ? Math.max(240, Math.min(width - 20, 620)) : tab === 'Review' ? Math.min(width - 90, 400) : Math.min(width - 60, 430);
+  const flipView = tab === 'Review' && reviewFlipped;
+  const rowOrder = flipView ? [7, 6, 5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5, 6, 7];
+  const colOrder = rowOrder;
   const board = useMemo(() => game.board(), [game]);
   const targetSquares = useMemo(() => new Set(targets), [targets]);
 
@@ -427,8 +450,8 @@ export default function App() {
       return;
     }
     const cell = boardSize / 8;
-    const x = square => FILES.indexOf(square[0]) * cell;
-    const y = square => (8 - Number(square[1])) * cell;
+    const x = square => (flipView ? 7 - FILES.indexOf(square[0]) : FILES.indexOf(square[0])) * cell;
+    const y = square => (flipView ? Number(square[1]) - 1 : 8 - Number(square[1])) * cell;
     animationPosition.stopAnimation();
     animationPosition.setValue({ x: x(move.from), y: y(move.from) });
     setAnimatedPiece({ from: move.from, glyph: PIECES[piece.color + piece.type.toUpperCase()], color: piece.color });
@@ -469,6 +492,26 @@ export default function App() {
     }
   }
 
+  // Loads a prepared game into the review board at the start position.
+  function openReviewGame(prepared, boardMessage) {
+    reviewRunRef.current += 1; // invalidates any analysis that is still running
+    reviewStopRef.current = false;
+    setPgnAnalyzing(false);
+    setAutoPlay(false);
+    setImportedGame(prepared);
+    setReviewEvals([]);
+    setReviewPly(0);
+    setBestArrowMode('auto');
+    setPgnProgress(0);
+    setPgnError('');
+    setGame(new Chess(prepared.plies[0].fen));
+    setHistory(prepared.plies.map(ply => ply.san));
+    setSelected(null);
+    setTargets([]);
+    setAnimatedPiece(null);
+    if (boardMessage) setMessage(boardMessage);
+  }
+
   function importPgnGame() {
     try {
       if (!pgnText.trim()) throw new Error('Choose a PGN file or paste PGN text first.');
@@ -478,33 +521,20 @@ export default function App() {
       const verbose = parsed.history({ verbose: true });
       if (!verbose.length) throw new Error('This PGN contains no moves.');
       const initialFen = headers.FEN || new Chess().fen();
-      const replay = new Chess(initialFen);
-      const plies = verbose.map((move, index) => {
-        const beforeFen = replay.fen();
-        const color = replay.turn();
-        const applied = replay.move(move.san);
-        if (!applied) throw new Error('Could not replay move ' + (index + 1) + '.');
-        return {
-          index: index + 1,
-          fullMove: Math.floor(index / 2) + 1,
-          color,
-          san: applied.san,
-          uci: applied.from + applied.to + (applied.promotion || ''),
-          fen: beforeFen,
-          afterFen: replay.fen()
-        };
-      });
-      setImportedGame({ headers, plies, finalFen: replay.fen(), result: headers.Result || '*', finalStatus: replay.isGameOver() ? (replay.isCheckmate() ? 'Checkmate' : 'Draw') : 'Game imported' });
-      setPgnAnalysis([]);
-      setPgnProgress(0);
-      setPgnError('');
-      setGame(replay);
-      setHistory(replay.history());
-      setSelected(null);
-      setTargets([]);
-      setMessage('Imported ' + plies.length + ' half-moves. Run Stockfish review to analyse every played move.');
+      const plies = buildPlies(initialFen, verbose.map(move => move.san), BOOK_INDEX);
+      const last = plies[plies.length - 1];
+      const end = new Chess(last.afterFen);
+      openReviewGame({
+        headers,
+        plies,
+        finalFen: last.afterFen,
+        result: headers.Result || '*',
+        finalStatus: end.isGameOver() ? (end.isCheckmate() ? 'Checkmate' : 'Draw') : 'Game imported',
+        opening: last.openingName
+      }, 'Imported ' + plies.length + ' half-moves. Tap "Analyse game" to rate every move.');
     } catch (error) {
       setImportedGame(null);
+      setReviewEvals([]);
       setPgnError(error.message || 'Invalid PGN. Check the file and try again.');
     }
   }
@@ -514,22 +544,14 @@ export default function App() {
       const savedMoves = [...completedMovesRef.current];
       if (!savedMoves.length) { setMessage('Play a game first, then review it.'); return; }
       const headers = game.header();
-      const replay = new Chess(headers.FEN || undefined);
-      const plies = [];
-      for (let index = 0; index < savedMoves.length; index += 1) {
-        const san = savedMoves[index];
-        const beforeFen = replay.fen();
-        const color = replay.turn();
-        const applied = replay.move(san);
-        if (!applied) throw new Error('Could not reconstruct completed move ' + (index + 1));
-        plies.push({ index: index + 1, fullMove: Math.floor(index / 2) + 1, color, san: applied.san, uci: applied.from + applied.to + (applied.promotion || ''), fen: beforeFen, afterFen: replay.fen() });
-      }
+      const plies = buildPlies(headers.FEN || undefined, savedMoves, BOOK_INDEX);
       const result = timeoutSide ? (timeoutSide === 'w' ? '0-1' : '1-0') : game.isDraw() ? '1/2-1/2' : game.turn() === 'w' ? '0-1' : '1-0';
       headers.White = headers.White || (playMode === 'pvp' ? 'Player 1' : 'You');
       headers.Black = headers.Black || (playMode === 'pvp' ? 'Player 2' : selectedBot.name);
       headers.Result = result;
-      const prepared = { headers, plies, finalFen: game.fen(), result, finalStatus: timeoutSide ? 'Timeout' : game.isCheckmate() ? 'Checkmate' : game.isDraw() ? 'Draw' : 'Game complete' };
-      setImportedGame(prepared); setPgnAnalysis([]); setPgnProgress(0); setPgnError(''); setTab('Review'); setGame(new Chess(prepared.finalFen)); setHistory([...savedMoves]); setSelected(null); setTargets([]); setMessage('Your completed game is loaded. Stockfish review is starting.');
+      const prepared = { headers, plies, finalFen: game.fen(), result, finalStatus: timeoutSide ? 'Timeout' : game.isCheckmate() ? 'Checkmate' : game.isDraw() ? 'Draw' : 'Game complete', opening: plies[plies.length - 1].openingName };
+      setTab('Review');
+      openReviewGame(prepared, 'Your completed game is loaded. Stockfish review is starting.');
       analyzeImportedGame(prepared);
     } catch (error) {
       setPgnError((error && error.message) || 'Could not prepare game review. Please try again.');
@@ -537,42 +559,98 @@ export default function App() {
     }
   }
 
+  function stopReview() {
+    reviewStopRef.current = true;
+    setPgnAnalyzing(false);
+  }
 
-  async function analyzeImportedGame(reviewSource = importedGame) {
-    if (!reviewSource || pgnAnalyzing) return;
-    const maxPlies = Math.min(reviewSource.plies.length, 60);
-    setReviewPhase('analyzing');
+  // Evaluates every position of the game once (N + 1 positions for N half-moves).
+  async function analyzeImportedGame(source = importedGame, depth = reviewDepth) {
+    if (!source || !source.plies.length) return;
+    const runId = reviewRunRef.current + 1;
+    reviewRunRef.current = runId;
+    reviewStopRef.current = false;
+    const plies = source.plies;
+    const total = plies.length + 1;
     setPgnAnalyzing(true);
-    setPgnAnalysis([]);
     setPgnProgress(0);
     setPgnError('');
-    const results = [];
+    setReviewEvals([]);
+    const evals = [];
+    let mode = engineMode;
+    const cancelled = () => reviewStopRef.current || runId !== reviewRunRef.current;
     try {
-      let currentEval = null;
-      for (let i = 0; i < maxPlies; i += 1) {
-        const ply = reviewSource.plies[i];
-        const before = currentEval || await analyzeFen(ply.fen, 10, engineMode);
-        const after = await analyzeFen(ply.afterFen, 10, engineMode);
-        currentEval = after;
-        const best = String(before.bestmove || '').match(/[a-h][1-8][a-h][1-8][qrbn]?/i);
-        const beforeWhite = Number(before.evaluation || 0);
-        const afterWhite = Number(after.evaluation || 0);
-        const loss = ply.color === 'w' ? beforeWhite - afterWhite : afterWhite - beforeWhite;
-        const lossCp = Math.max(0, loss * 100);
-        const classification = lossCp <= 15 ? 'Best' : lossCp <= 35 ? 'Excellent' : lossCp <= 70 ? 'Good' : lossCp <= 130 ? 'Inaccuracy' : lossCp <= 250 ? 'Mistake' : 'Blunder';
-        results.push({ ...ply, evaluation: before.evaluation, mate: before.mate, bestmove: best ? best[0] : before.bestmove, continuation: before.continuation || '', depth: before.depth || 10, bestMovePlayed: !!(best && best[0].toLowerCase() === ply.uci.toLowerCase()), evalLoss: lossCp, classification, engine: before.engine });
-        setPgnAnalysis([...results]);
+      for (let i = 0; i < total; i += 1) {
+        if (cancelled()) break;
+        const fen = i === 0 ? plies[0].fen : plies[i - 1].afterFen;
+        let evaluation = terminalEval(fen); // mate / draw positions need no engine
+        if (!evaluation) {
+          let raw = null;
+          let lastError = null;
+          for (let attempt = 0; attempt < 2 && !raw; attempt += 1) {
+            try {
+              if (mode === 'Online only') {
+                raw = await analyzeOnlineFen(fen, depth);
+              } else {
+                try {
+                  raw = await analyzeLocalFen(fen, depth, 2); // 2 lines lets the review spot "only moves"
+                } catch (localError) {
+                  if (mode === 'Local only') throw localError;
+                  mode = 'Online only'; // local engine is unavailable: stay online for the rest of the review
+                  raw = await analyzeOnlineFen(fen, depth);
+                }
+              }
+            } catch (error) {
+              lastError = error;
+            }
+          }
+          if (!raw) throw lastError || new Error('Stockfish analysis failed.');
+          evaluation = engineResultToEval(raw);
+        }
+        if (cancelled()) break;
+        evals.push(evaluation);
+        setReviewEvals([...evals]);
         setPgnProgress(i + 1);
       }
-      if (reviewSource.plies.length > maxPlies) setPgnError('Analysed the first 60 half-moves to keep review time reasonable. The imported game contains ' + reviewSource.plies.length + '.');
-      setMessage('Stockfish review complete for ' + results.length + ' moves. Move classifications use the change in engine evaluation after each played move.');
+      if (runId === reviewRunRef.current) {
+        if (reviewStopRef.current) setMessage('Analysis stopped. You can still review the moves analysed so far.');
+        else if (evals.length === total) setMessage('Review complete. Step through the moves or jump to the key moments.');
+      }
     } catch (error) {
-      setPgnError((error.message || 'Stockfish review failed.') + (engineMode === 'Local only' ? ' Try Auto mode or restart the app.' : ' Switch engine mode and retry.'));
+      if (runId === reviewRunRef.current) {
+        setPgnError((error.message || 'Stockfish review failed.') + (engineMode === 'Local only' ? ' Try Auto mode or restart the app.' : ' Check your connection or switch engine mode, then retry.'));
+      }
     } finally {
-      setPgnAnalyzing(false);
-      setReviewPhase(results.length ? 'report' : 'idle');
+      if (runId === reviewRunRef.current) setPgnAnalyzing(false);
     }
   }
+
+  function goToPly(target) {
+    if (!importedGame) return;
+    const total = importedGame.plies.length;
+    const next = Math.max(0, Math.min(total, target));
+    setReviewPly(next);
+    setBestArrowMode('auto');
+    setGame(new Chess(next === 0 ? importedGame.plies[0].fen : importedGame.plies[next - 1].afterFen));
+    setSelected(null);
+    setTargets([]);
+    setAnimatedPiece(null);
+  }
+
+  function jumpToKeyMoment(direction) {
+    if (!review) return;
+    const keys = review.moves.filter(move => KEY_CLASSES.includes(move.classification)).map(move => move.index);
+    const target = direction > 0 ? keys.find(index => index > reviewPly) : [...keys].reverse().find(index => index < reviewPly);
+    if (target === undefined) { setMessage(direction > 0 ? 'No more key moments after this point.' : 'No earlier key moments.'); return; }
+    goToPly(target);
+  }
+
+  useEffect(() => {
+    if (!autoPlay) return undefined;
+    if (tab !== 'Review' || !importedGame || reviewPly >= importedGame.plies.length) { setAutoPlay(false); return undefined; }
+    const timer = setTimeout(() => goToPly(reviewPly + 1), 1100);
+    return () => clearTimeout(timer);
+  }, [autoPlay, reviewPly, tab, importedGame]);
 
 
   async function analyzeCurrentPosition() {
@@ -606,6 +684,10 @@ export default function App() {
   }
 
   function selectSquare(square) {
+    if (tab === 'Review' && importedGame) {
+      setMessage('Use the arrows, the graph or the move list to step through the game.');
+      return;
+    }
     if (game.isGameOver() || timeoutSide) return;
     const premoveColor = playMode === 'pvp' ? (selected ? game.get(selected)?.color : game.turn() === 'w' ? 'b' : 'w') : 'w';
     const queueingPremove = tab === 'Play' && ((playMode === 'computer' && game.turn() === 'b') || (playMode === 'pvp' && (selected ? game.get(selected)?.color !== game.turn() : game.get(square)?.color !== game.turn())));
@@ -828,6 +910,31 @@ export default function App() {
   const progress = Math.min(lessonIndex, LESSONS.length);
   const isAiTurn = tab === 'Play' && game.turn() === 'b' && !game.isGameOver();
 
+  // ---- Game Review view state ----
+  const reviewActive = tab === 'Review' && !!importedGame;
+  const reviewTotal = importedGame ? importedGame.plies.length : 0;
+  const reviewComplete = !!importedGame && reviewEvals.length === reviewTotal + 1;
+  const reviewPlyData = importedGame && reviewPly > 0 ? importedGame.plies[reviewPly - 1] : null;
+  const reviewMove = review && reviewPly > 0 ? review.moves[reviewPly - 1] || null : null;
+  const positionEval = reviewEvals[reviewPly] || null;
+  const barPercent = positionEval ? whiteWinPercent(positionEval) : 50;
+  const barLabel = positionEval ? formatEval(positionEval, true) : '0.0';
+  const whiteName = (importedGame && importedGame.headers && importedGame.headers.White) || 'White';
+  const blackName = (importedGame && importedGame.headers && importedGame.headers.Black) || 'Black';
+  const whiteElo = importedGame && importedGame.headers ? importedGame.headers.WhiteElo : null;
+  const blackElo = importedGame && importedGame.headers ? importedGame.headers.BlackElo : null;
+  const reviewTint = reviewActive && reviewPlyData ? { from: reviewPlyData.from, to: reviewPlyData.to, color: reviewMove ? CLASS_META[reviewMove.classification].color : '#e6d34f' } : null;
+  const bestIsDifferent = !!reviewMove && !!reviewMove.bestmove && reviewMove.bestmove !== reviewMove.uci && reviewMove.classification !== 'Forced';
+  const bestArrowVisible = bestIsDifferent && (bestArrowMode === 'on' || (bestArrowMode === 'auto' && BAD_CLASSES.includes(reviewMove.classification)));
+  const overlayArrow = bestArrowVisible ? { from: reviewMove.bestmove.slice(0, 2), to: reviewMove.bestmove.slice(2, 4), color: 'rgba(129,182,76,0.88)' } : null;
+  const overlayBadge = reviewMove ? { square: reviewMove.to, cls: reviewMove.classification } : null;
+  const bestSan = useMemo(() => (bestIsDifferent ? uciToSan(reviewMove.fen, reviewMove.bestmove) : ''), [bestIsDifferent, reviewMove]);
+  const engineLine = useMemo(() => {
+    if (!reviewActive || !positionEval || positionEval.terminal) return '';
+    const fen = reviewPly === 0 ? importedGame.plies[0].fen : importedGame.plies[reviewPly - 1].afterFen;
+    return formatSanLine(uciLineToSan(fen, positionEval.pv, 6));
+  }, [reviewActive, positionEval, reviewPly, importedGame]);
+
   return (
     <SafeAreaView style={styles.safe}>
       <StatusBar hidden={fullScreen && tab === 'Play'} barStyle="light-content" backgroundColor={COLORS.bg} />
@@ -943,54 +1050,99 @@ export default function App() {
             </View>
           )}
 
-          <View style={[styles.board, fullScreen && tab === 'Play' && styles.boardFullscreen, { width: boardSize, height: boardSize }]}>
-            {board.map((row, r) => (
-              <View key={'rank-' + r} style={styles.boardRank}>
-                {row.map((piece, c) => {
-              const square = FILES[c] + String(8 - r);
-              const light = (r + c) % 2 === 0;
-              const isTarget = targetSquares.has(square);
-              const isSelected = selected === square;
-              const isPremoveSquare = !!pendingPremove && (pendingPremove.from === square || pendingPremove.to === square);
-              return (
-                <Pressable
-                  key={square}
-                  disabled={false}
-                  onPress={() => selectSquare(square)}
-                  style={[styles.square, {
-                    flex: 1,
-                    backgroundColor: isSelected ? '#d6c45e' : isPremoveSquare ? '#b7a05b' : light ? activeSquares[0] : activeSquares[1]
-                  }]}
-                >
-                  {isTarget && <View style={[styles.target, piece && styles.targetCapture]} />}
-                  {!!piece && !(animatedPiece && animatedPiece.from === square) && (
-                    <Text style={[styles.piece, {
-                      fontSize: Math.max(22, boardSize / 12),
-                      color: piece.color === 'w' ? activePieceColors.white : activePieceColors.black,
-                      textShadowColor: activePieceColors.shadow
-                    }]}>{PIECES[piece.color + piece.type.toUpperCase()]}</Text>
-                  )}
-                  {c === 0 && <Text style={styles.rank}>{8 - r}</Text>}
-                  {r === 7 && <Text style={styles.file}>{FILES[c]}</Text>}
-                </Pressable>
-                );
-                })}
-              </View>
-            ))}
-            {animatedPiece && (
-              <Animated.View pointerEvents="none" style={[styles.movingPiece, { width: boardSize / 8, height: boardSize / 8 }, { transform: animationPosition.getTranslateTransform() }]}>
-                <Text style={[styles.piece, { fontSize: Math.max(22, boardSize / 12), color: animatedPiece.color === 'w' ? activePieceColors.white : activePieceColors.black, textShadowColor: activePieceColors.shadow }]}>{animatedPiece.glyph}</Text>
-              </Animated.View>
-            )}
+          {reviewActive && <PlayerBar name={flipView ? whiteName : blackName} rating={flipView ? whiteElo : blackElo} color={flipView ? 'w' : 'b'} accuracy={reviewComplete ? (flipView ? review.accuracy.w : review.accuracy.b) : null} />}
+          <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6 }}>
+            {tab === 'Review' && <EvalBar height={boardSize} whitePercent={barPercent} label={barLabel} flipped={flipView} />}
+            <View style={[styles.board, fullScreen && tab === 'Play' && styles.boardFullscreen, { width: boardSize, height: boardSize }]}>
+              {rowOrder.map(r => (
+                <View key={'rank-' + r} style={styles.boardRank}>
+                  {colOrder.map(c => {
+                    const piece = board[r][c];
+                    const square = FILES[c] + String(8 - r);
+                    const light = (r + c) % 2 === 0;
+                    const isTarget = targetSquares.has(square);
+                    const isSelected = selected === square;
+                    const isPremoveSquare = !!pendingPremove && (pendingPremove.from === square || pendingPremove.to === square);
+                    const baseColor = light ? activeSquares[0] : activeSquares[1];
+                    const tint = reviewTint && (square === reviewTint.from || square === reviewTint.to) ? blendHex(baseColor, reviewTint.color, 0.55) : null;
+                    return (
+                      <Pressable
+                        key={square}
+                        disabled={false}
+                        onPress={() => selectSquare(square)}
+                        style={[styles.square, {
+                          flex: 1,
+                          backgroundColor: isSelected ? '#d6c45e' : isPremoveSquare ? '#b7a05b' : tint || baseColor
+                        }]}
+                      >
+                        {isTarget && <View style={[styles.target, piece && styles.targetCapture]} />}
+                        {!!piece && !(animatedPiece && animatedPiece.from === square) && (
+                          <Text style={[styles.piece, {
+                            fontSize: Math.max(22, boardSize / 12),
+                            color: piece.color === 'w' ? activePieceColors.white : activePieceColors.black,
+                            textShadowColor: activePieceColors.shadow
+                          }]}>{PIECES[piece.color + piece.type.toUpperCase()]}</Text>
+                        )}
+                        {c === colOrder[0] && <Text style={styles.rank}>{8 - r}</Text>}
+                        {r === rowOrder[7] && <Text style={styles.file}>{FILES[c]}</Text>}
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              ))}
+              {animatedPiece && (
+                <Animated.View pointerEvents="none" style={[styles.movingPiece, { width: boardSize / 8, height: boardSize / 8 }, { transform: animationPosition.getTranslateTransform() }]}>
+                  <Text style={[styles.piece, { fontSize: Math.max(22, boardSize / 12), color: animatedPiece.color === 'w' ? activePieceColors.white : activePieceColors.black, textShadowColor: activePieceColors.shadow }]}>{animatedPiece.glyph}</Text>
+                </Animated.View>
+              )}
+              {reviewActive && <BoardOverlay boardSize={boardSize} flipped={flipView} badge={overlayBadge} arrow={overlayArrow} />}
+            </View>
           </View>
+          {reviewActive && <PlayerBar name={flipView ? blackName : whiteName} rating={flipView ? blackElo : whiteElo} color={flipView ? 'b' : 'w'} accuracy={reviewComplete ? (flipView ? review.accuracy.b : review.accuracy.w) : null} />}
 
           {tab === 'Review' && (
             <View style={{ width: '100%', gap: 10, marginTop: 12 }}>
-              {pgnAnalyzing && <View style={styles.analysisLoadingCard}><Text style={styles.analysisLoadingTitle}>♟ ANALYSING GAME</Text><Text style={styles.analysisLoadingSubtitle}>Stockfish is reviewing your moves</Text><View style={styles.analysisProgressTrack}><View style={[styles.analysisProgressFill, { width: Math.max(4, pgnProgress / Math.max(1, Math.min(importedGame?.plies?.length || 1, 60)) * 100) + '%' }]} /></View><Text style={styles.analysisProgressText}>{pgnProgress} / {Math.min(importedGame?.plies?.length || 0, 60)} half-moves · Evaluating positions · Detecting mistakes</Text></View>}
-              <View style={styles.reviewTopBar}>
-                <View style={styles.reviewCoachAvatar}><Text style={styles.reviewCoachAvatarText}>♟</Text></View>
-                <View style={styles.reviewCoachBubble}><Text style={styles.reviewCoachText}>{pgnAnalysis.length ? 'Your game has been analysed. Check the move classifications and engine lines below.' : 'Import your Chess.com PGN and let Stockfish review the critical moments in your game.'}</Text></View>
-              </View>
+              {pgnAnalyzing && <AnalysisProgress done={pgnProgress} total={reviewTotal + 1} onStop={stopReview} />}
+              {reviewActive ? (
+                <>
+                  <ReviewControls
+                    ply={reviewPly}
+                    total={reviewTotal}
+                    autoPlay={autoPlay}
+                    onFirst={() => goToPly(0)}
+                    onPrev={() => goToPly(reviewPly - 1)}
+                    onNext={() => goToPly(reviewPly + 1)}
+                    onLast={() => goToPly(reviewTotal)}
+                    onAuto={() => setAutoPlay(value => !value)}
+                    onFlip={() => setReviewFlipped(value => !value)}
+                    onPrevKey={() => jumpToKeyMoment(-1)}
+                    onNextKey={() => jumpToKeyMoment(1)}
+                    hasKeyMoments={!!review && review.moves.some(move => KEY_CLASSES.includes(move.classification))}
+                  />
+                  <ReviewCoach
+                    ply={reviewPly}
+                    move={reviewMove}
+                    plyData={reviewPlyData}
+                    bestSan={bestSan}
+                    engineEval={positionEval}
+                    engineLine={engineLine}
+                    openingName={importedGame.opening}
+                    analysed={reviewEvals.length > 0}
+                    analysing={pgnAnalyzing}
+                    canShowBest={bestIsDifferent}
+                    bestVisible={bestArrowVisible}
+                    onToggleBest={() => setBestArrowMode(bestArrowVisible ? 'off' : 'on')}
+                    onAnalyse={() => analyzeImportedGame(importedGame)}
+                  />
+                  {reviewEvals.length > 1 && <EvalGraph winPercents={review ? review.winPercents : []} count={reviewTotal + 1} ply={reviewPly} moves={review ? review.moves : []} onSelect={goToPly} />}
+                  {!!review && review.moves.length > 0 && <ReviewSummary whiteName={whiteName} blackName={blackName} accuracy={review.accuracy} counts={review.counts} openingName={importedGame.opening} complete={reviewComplete} />}
+                </>
+              ) : (
+                <View style={styles.reviewTopBar}>
+                  <View style={styles.reviewCoachAvatar}><Text style={styles.reviewCoachAvatarText}>♟</Text></View>
+                  <View style={styles.reviewCoachBubble}><Text style={styles.reviewCoachText}>Import your Chess.com PGN and let Stockfish rate every move, just like a Chess.com game review.</Text></View>
+                </View>
+              )}
               <View style={styles.engineModeCard}>
                 <Text style={styles.sectionTitle}>Analysis engine</Text>
                 <View style={styles.engineModeRow}>
@@ -1001,39 +1153,16 @@ export default function App() {
                   ))}
                 </View>
                 <Text style={styles.helper}>{engineMode === 'Auto' ? 'Local Stockfish first; online Stockfish is the fallback.' : engineMode === 'Local only' ? 'Runs Stockfish on this phone. Internet is not required.' : 'Uses the online Stockfish service and requires internet.'}</Text>
+                <Text style={styles.helper}>Analysis depth</Text>
+                <View style={styles.engineModeRow}>
+                  {[{ label: 'Quick', value: 8 }, { label: 'Standard', value: 12 }, { label: 'Deep', value: 16 }].map(option => (
+                    <Pressable key={option.value} onPress={() => setReviewDepth(option.value)} style={[styles.engineModeButton, reviewDepth === option.value && styles.engineModeButtonActive]}>
+                      <Text style={[styles.engineModeText, reviewDepth === option.value && styles.engineModeTextActive]}>{option.label} · {option.value}</Text>
+                    </Pressable>
+                  ))}
+                </View>
+                <Text style={styles.helper}>Deeper analysis is more accurate but slower. Online mode is capped at depth 15.</Text>
               </View>
-              {!!pgnAnalysis.length && <View style={styles.reviewReportCard}><Text style={styles.reviewReportEyebrow}>ROYAL GAMBIT · GAME REPORT</Text><Text style={styles.reviewReportTitle}>Game Review</Text><View style={styles.reviewAccuracyRow}><View style={styles.reviewAccuracyCard}><Text style={styles.reviewAccuracyLabel} numberOfLines={1}>{importedGame?.headers?.White || 'White'}</Text><Text style={styles.reviewAccuracyValue}>{Math.max(0,Math.min(100,100-pgnAnalysis.filter(x=>x.color==='w').reduce((s,x)=>s+(x.evalLoss||0),0)/Math.max(1,pgnAnalysis.filter(x=>x.color==='w').length)*0.22)).toFixed(1)}%</Text><Text style={styles.reviewAccuracyCaption}>Accuracy estimate</Text></View><View style={styles.reviewAccuracyCard}><Text style={styles.reviewAccuracyLabel} numberOfLines={1}>{importedGame?.headers?.Black || 'Black'}</Text><Text style={styles.reviewAccuracyValue}>{Math.max(0,Math.min(100,100-pgnAnalysis.filter(x=>x.color==='b').reduce((s,x)=>s+(x.evalLoss||0),0)/Math.max(1,pgnAnalysis.filter(x=>x.color==='b').length)*0.22)).toFixed(1)}%</Text><Text style={styles.reviewAccuracyCaption}>Accuracy estimate</Text></View></View><View style={styles.reviewQuickStats}><View><Text style={styles.reviewQuickStatValue}>{pgnAnalysis.length}</Text><Text style={styles.reviewQuickStatLabel}>HALF-MOVES ANALYSED</Text></View><View><Text style={styles.reviewQuickStatValue}>{pgnAnalysis.filter(x=>['Best','Excellent','Good'].includes(x.classification)).length}</Text><Text style={styles.reviewQuickStatLabel}>GOOD+ MOVES</Text></View></View><Pressable style={styles.reviewStartButton} onPress={()=>{ setShowReviewMoves(v=>!v); setReviewPhase('moves'); }}><Text style={styles.reviewStartButtonText}>{showReviewMoves?'HIDE MOVE REVIEW':'START REVIEW  →'}</Text></Pressable></View>}
-              {!!pgnAnalysis.length && <View style={styles.reviewSummaryCard}>
-                <Text style={styles.reviewSummaryTitle}>GAME REVIEW SUMMARY</Text>
-                <Text style={styles.helper}>Move quality is estimated from Stockfish evaluation loss after each move.</Text>
-                <View style={styles.reviewTableHeader}>
-                  <Text style={[styles.reviewTablePlayer, { flex: 1.25 }]}>MOVE TYPE</Text>
-                  <Text style={styles.reviewTablePlayer} numberOfLines={1}>{importedGame?.headers?.White || 'White'}</Text>
-                  <Text style={styles.reviewTablePlayer} numberOfLines={1}>{importedGame?.headers?.Black || 'Black'}</Text>
-                </View>
-                {[
-                  { label: 'Best', color: '#8fca59' },
-                  { label: 'Excellent', color: '#8fca59' },
-                  { label: 'Good', color: '#d0bd60' },
-                  { label: 'Inaccuracy', color: '#e5a154' },
-                  { label: 'Mistake', color: '#f18a57' },
-                  { label: 'Blunder', color: '#f06464' }
-                ].map(row => <View key={row.label} style={styles.reviewTableRow}>
-                  <Text style={[styles.reviewTableCategory, { color: row.color }]}>{row.label}</Text>
-                  <Text style={styles.reviewTableCount}>{pgnAnalysis.filter(x => x.color === 'w' && x.classification === row.label).length}</Text>
-                  <Text style={styles.reviewTableCount}>{pgnAnalysis.filter(x => x.color === 'b' && x.classification === row.label).length}</Text>
-                </View>)}
-                <View style={styles.reviewTableTotals}>
-                  <Text style={[styles.reviewTableCategory, { flex: 1.25 }]}>Moves reviewed</Text>
-                  <Text style={styles.reviewTableCount}>{pgnAnalysis.filter(x => x.color === 'w').length}</Text>
-                  <Text style={styles.reviewTableCount}>{pgnAnalysis.filter(x => x.color === 'b').length}</Text>
-                </View>
-                <Text style={styles.helper}>“Good moves” = Best + Excellent + Good. This is an engine-based estimate, not Chess.com’s proprietary accuracy score.</Text>
-                <View style={styles.reviewGoodRow}>
-                  <View style={styles.reviewGoodCard}><Text style={styles.reviewGoodLabel}>{importedGame?.headers?.White || 'White'} · GOOD+</Text><Text style={styles.reviewGoodValue}>{pgnAnalysis.filter(x => x.color === 'w' && ['Best', 'Excellent', 'Good'].includes(x.classification)).length}</Text></View>
-                  <View style={styles.reviewGoodCard}><Text style={styles.reviewGoodLabel}>{importedGame?.headers?.Black || 'Black'} · GOOD+</Text><Text style={styles.reviewGoodValue}>{pgnAnalysis.filter(x => x.color === 'b' && ['Best', 'Excellent', 'Good'].includes(x.classification)).length}</Text></View>
-                </View>
-              </View>}
               <View style={styles.pgnCard}>
                 <Text style={styles.sectionTitle}>Import a Chess.com game</Text>
                 <Text style={styles.helper}>Export your game from Chess.com as PGN, then select the .pgn file or paste its contents here.</Text>
@@ -1058,21 +1187,9 @@ export default function App() {
                   <View style={styles.importedSummary}>
                     <Text style={styles.importedTitle}>{importedGame.headers.White || 'White'} vs {importedGame.headers.Black || 'Black'}</Text>
                     <Text style={styles.helper}>{importedGame.headers.Event || 'Imported PGN'} · {importedGame.plies.length} half-moves · Result {importedGame.result}</Text>
-                    <Pressable onPress={() => { setShowReviewMoves(false); setReviewPhase('analyzing'); analyzeImportedGame(importedGame); }} disabled={pgnAnalyzing} style={styles.primaryButton}>
-                      {pgnAnalyzing ? <ActivityIndicator color="#10180d" /> : <Text style={styles.primaryText}>Analyse full game with Stockfish</Text>}
+                    <Pressable onPress={() => analyzeImportedGame(importedGame)} disabled={pgnAnalyzing} style={styles.primaryButton}>
+                      {pgnAnalyzing ? <ActivityIndicator color="#10180d" /> : <Text style={styles.primaryText}>{reviewEvals.length ? 'Re-run analysis' : 'Analyse full game with Stockfish'}</Text>}
                     </Pressable>
-                    {pgnAnalyzing && <Text style={styles.helper}>Analysing {pgnProgress}/{Math.min(importedGame.plies.length, 60)} moves with Stockfish… Keep this screen open.</Text>}
-                    {!!pgnAnalysis.length && <Text style={styles.importedTitle}>Engine review · {pgnAnalysis.length} moves analysed</Text>}
-                    {showReviewMoves && pgnAnalysis.map(item => (
-                      <View key={item.index} style={styles.pgnMoveRow}>
-                        <View style={styles.pgnMoveLabelBlock}><Text style={styles.pgnMoveLabel}>{item.fullMove}{item.color === 'w' ? '.' : '…'} {item.san}</Text><Text style={[styles.moveClassTag, item.classification === 'Best' || item.classification === 'Excellent' ? styles.moveClassGood : item.classification === 'Blunder' || item.classification === 'Mistake' ? styles.moveClassBad : styles.moveClassOkay]}>{item.classification || (item.bestMovePlayed ? 'Top move' : 'Review')}</Text></View>
-                        <View style={{ flex: 1 }}>
-                          <Text style={styles.pgnMoveEval}>{item.mate !== null && item.mate !== undefined ? 'Mate ' + item.mate : 'Eval ' + (Number(item.evaluation) > 0 ? '+' : '') + Number(item.evaluation || 0).toFixed(2)}</Text>
-                          <Text style={styles.helper}>Best: {item.bestmove || 'Unavailable'} · loss {Math.round(item.evalLoss || 0)} cp · {item.engine || 'Stockfish'}</Text>
-                          {!!item.continuation && <Text style={styles.pgnLine}>Line: {item.continuation}</Text>}
-                        </View>
-                      </View>
-                    ))}
                   </View>
                 )}
               </View>
@@ -1108,7 +1225,7 @@ export default function App() {
               {analysis && (
                 <View style={styles.analysisCard}>
                   <Text style={styles.coachTitle}>{analysis.engine || 'STOCKFISH'} · DEPTH {analysis.depth}</Text>
-                  <Text style={styles.coachBody}>Evaluation: {analysis.mate !== null && analysis.mate !== undefined ? 'Mate in ' + analysis.mate : (Number(analysis.evaluation) > 0 ? '+' : '') + Number(analysis.evaluation || 0).toFixed(2)} · Best move: {analysis.bestmove || 'Not available'}</Text>
+                  <Text style={styles.coachBody}>Evaluation: {formatEval({ cp: Math.round(Number(analysis.evaluation || 0) * 100), mate: analysis.mate === undefined ? null : analysis.mate })} · Best move: {analysis.bestmove || 'Not available'}</Text>
                   {!!analysis.continuation && <Text style={styles.helper}>Best line: {analysis.continuation}</Text>}
                 </View>
               )}
@@ -1129,7 +1246,7 @@ export default function App() {
 
           {tab === 'Play' && fullScreen && <Text style={styles.fullscreenHint}>{clockStarted ? 'Clock running · ' + (game.turn() === 'w' ? 'White' : 'Black') + ' to move' : 'Choose a time control and tap Start game'}</Text>}
           {(tab === 'Play' && (game.isGameOver() || timeoutSide)) && <Pressable onPress={reviewCompletedGame} style={styles.primaryButton}><Text style={styles.primaryText}>Review completed game · Stockfish</Text></Pressable>}
-          <View style={styles.actions}>
+          {!reviewActive && <View style={styles.actions}>
             <Pressable onPress={undo} disabled={!history.length || aiThinking} style={[styles.secondaryButton, (!history.length || aiThinking) && styles.disabledButton]}>
               <Text style={styles.secondaryText}>↶ Undo</Text>
             </Pressable>
@@ -1139,7 +1256,7 @@ export default function App() {
             <Pressable onPress={() => { restart(); resetClock(timeMinutes, false); }} style={styles.secondaryButton}>
               <Text style={styles.secondaryText}>↻</Text>
             </Pressable>
-          </View>
+          </View>}
         </View>
 
         {!(fullScreen && tab === 'Play') && <>
@@ -1160,6 +1277,9 @@ export default function App() {
         </View>
 
         {tab === 'Review' ? (
+          reviewActive ? (
+            <ReviewMoveList plies={importedGame.plies} classified={review ? review.moves : []} ply={reviewPly} onSelect={goToPly} />
+          ) : (
           <View style={styles.reviewCard}>
             {movePairs.length ? movePairs.map(pair => (
               <View key={pair.number} style={styles.moveRow}>
@@ -1169,6 +1289,7 @@ export default function App() {
               </View>
             )) : <Text style={styles.emptyText}>Your moves will appear here when you start playing.</Text>}
           </View>
+          )
         ) : tab === 'Play' ? (
           <View style={styles.reviewCard}>
             <View style={styles.matchStat}><Text style={styles.statLabel}>MOVES PLAYED</Text><Text style={styles.statValue}>{history.length}</Text></View>
