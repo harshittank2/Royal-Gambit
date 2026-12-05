@@ -34,8 +34,11 @@ Royal Gambit uses a premium forest-green, warm-ivory and muted-gold visual syste
 
 ### 🔎 Review
 - Import a Chess.com game using a PGN file or pasted PGN text.
-- Analyse positions and moves with Stockfish.
-- Review move-quality labels and compare White and Black move-quality totals.
+- Chess.com-style **Game Review**: Stockfish evaluates every position once, then rates each move as Brilliant, Great, Best, Excellent, Good, Book, Forced, Inaccuracy, Mistake, Miss or Blunder.
+- Evaluation bar, advantage graph (tap to jump), board highlights with rating badges, and a green arrow showing the best move after mistakes.
+- Step through with first/previous/next/last, auto-play, flip board, and jump between key moments.
+- Per-player accuracy and a move-quality summary table. Accuracy uses a Lichess-style win-chance formula, so it is close to, but not identical to, Chess.com's score.
+- Choose analysis depth (Quick / Standard / Deep) and engine mode; analysis can be stopped part-way and the moves analysed so far can still be reviewed.
 
 ### ♜ Stockfish
 - Local Stockfish engine support for on-device analysis.
