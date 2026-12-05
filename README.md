@@ -14,6 +14,23 @@ A mobile-first chess training app built with **Expo, React Native, and chess.js*
 
 > **Status:** Active development · Android APK builds are produced with GitHub Actions.
 
+## ✨ New: Chess.com Connect
+
+**Your Chess.com game history, now inside Royal Gambit.**
+
+Connect with your Chess.com username and browse your publicly available games without leaving the app. Pick a game and send it directly to Royal Gambit's existing Stockfish Game Review.
+
+- **Username-based connection:** enter a Chess.com username. No password, OAuth token or Chess.com login is requested.
+- **Browse game archives:** explore available monthly archives, including older games.
+- **Find the games you want:** filter by All, Rapid, Blitz, Bullet or Daily.
+- **Game details at a glance:** see your opponent, ratings, date, time class, colour and result.
+- **One-tap review:** open a game and load its PGN into Royal Gambit's full-game review flow.
+- **Your connection is remembered:** the username is stored locally on your device and can be disconnected at any time.
+
+> **API limitations:** Chess.com Connect uses Chess.com's public, read-only Published-Data API. It can only retrieve data Chess.com makes publicly available; it does not grant access to private games or account-only information. Chess.com may cache archive data, so the newest games might not appear immediately. This is a username-based public-data connection, not OAuth account authorization.
+
+**Try it:** Open **Review → Chess.com Connect**, enter a username, choose a month, and tap **Review** on a game.
+
 ## Interface
 
 Royal Gambit uses a premium forest-green, warm-ivory and muted-gold visual system, with a persistent bottom navigation and a training dashboard for quick access to play and review. The board, lessons and review workspace share the same visual language.
@@ -33,8 +50,9 @@ Royal Gambit uses a premium forest-green, warm-ivory and muted-gold visual syste
 - Includes the Italian Game, Ruy Lopez, Scotch Game, Queen's Gambit, King's Gambit, Evans Gambit, Danish Gambit, Smith–Morra Gambit, Sicilian Defence, French Defence, Caro–Kann Defence and London System.
 
 ### 🔎 Review
-- Import a Chess.com game using a PGN file or pasted PGN text.
-- Chess.com-style **Game Review**: Stockfish evaluates every position once, then rates each move as Brilliant, Great, Best, Excellent, Good, Book, Forced, Inaccuracy, Mistake, Miss or Blunder.
+- **Chess.com Connect:** browse public games by username, month and time class, then import a selected game directly into review.
+- Import a Chess.com game manually using a PGN file or pasted PGN text.
+- Stockfish evaluates every position once, then rates each move as Brilliant, Great, Best, Excellent, Good, Book, Forced, Inaccuracy, Mistake, Miss or Blunder.
 - Evaluation bar, advantage graph (tap to jump), board highlights with rating badges, and a green arrow showing the best move after mistakes.
 - Step through with first/previous/next/last, auto-play, flip board, and jump between key moments.
 - Per-player accuracy and a move-quality summary table. Accuracy uses a Lichess-style win-chance formula, so it is close to, but not identical to, Chess.com's score.
@@ -66,6 +84,7 @@ For a native Android development build, generate the Android project and build i
 
 ## Project notes
 - This is an independent chess-training project and is **not affiliated with Chess.com**.
+- Chess.com Connect uses only Chess.com's public, read-only API and is not an official Chess.com integration or endorsement.
 - The Magnus-style and Martin profiles are app difficulty presets, not official bots or endorsements by those players.
 - Stockfish is free software licensed under **GPL-3.0**. Anyone redistributing builds should review the upstream Stockfish licence and source-distribution requirements.
 - This project is under active development. Features, engine availability and UI may change between builds.
