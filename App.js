@@ -165,6 +165,16 @@ export default function App() {
   const [analyzing, setAnalyzing] = useState(false);
   const [pgnText, setPgnText] = useState('');
   const [pgnError, setPgnError] = useState('');
+  const [chessComUsername, setChessComUsername] = useState('');
+  const [chessComProfile, setChessComProfile] = useState(null);
+  const [chessComArchives, setChessComArchives] = useState([]);
+  const [chessComSelectedArchive, setChessComSelectedArchive] = useState('');
+  const [chessComGames, setChessComGames] = useState([]);
+  const [chessComLoading, setChessComLoading] = useState(false);
+  const [chessComLoadingGame, setChessComLoadingGame] = useState('');
+  const [chessComError, setChessComError] = useState('');
+  const [chessComFilter, setChessComFilter] = useState('All');
+  const [chessComShowAllGames, setChessComShowAllGames] = useState(false);
   const [importedGame, setImportedGame] = useState(null);
   const [pgnAnalyzing, setPgnAnalyzing] = useState(false);
   const [pgnProgress, setPgnProgress] = useState(0);
@@ -177,6 +187,7 @@ export default function App() {
   const reviewRunRef = useRef(0);
   const reviewStopRef = useRef(false);
   const review = useMemo(() => (importedGame ? classifyGame(importedGame.plies, reviewEvals) : null), [importedGame, reviewEvals]);
+  useEffect(() => { AsyncStorage.getItem('royalGambit.chessComUsername').then(value => { if (value) setChessComUsername(value); }).catch(() => {}); }, []);
   const [boardTheme, setBoardTheme] = useState('Wood');
   const [pieceTheme, setPieceTheme] = useState('Classic');
   const [themesReady, setThemesReady] = useState(false);
@@ -384,31 +395,126 @@ export default function App() {
     if (boardMessage) setMessage(boardMessage);
   }
 
+  function preparePgnGame(pgn, sourceLabel = 'Imported PGN') {
+    const parsed = new Chess();
+    parsed.loadPgn(String(pgn || '').trim());
+    const headers = parsed.header();
+    const verbose = parsed.history({ verbose: true });
+    if (!verbose.length) throw new Error('This PGN contains no moves.');
+    const initialFen = headers.FEN || new Chess().fen();
+    const plies = buildPlies(initialFen, verbose.map(move => move.san), BOOK_INDEX);
+    const last = plies[plies.length - 1];
+    const end = new Chess(last.afterFen);
+    return {
+      headers: { ...headers, Event: headers.Event || sourceLabel },
+      plies,
+      finalFen: last.afterFen,
+      result: headers.Result || '*',
+      finalStatus: end.isGameOver() ? (end.isCheckmate() ? 'Checkmate' : 'Draw') : 'Game imported',
+      opening: last.openingName
+    };
+  }
+
   function importPgnGame() {
     try {
       if (!pgnText.trim()) throw new Error('Choose a PGN file or paste PGN text first.');
-      const parsed = new Chess();
-      parsed.loadPgn(pgnText.trim());
-      const headers = parsed.header();
-      const verbose = parsed.history({ verbose: true });
-      if (!verbose.length) throw new Error('This PGN contains no moves.');
-      const initialFen = headers.FEN || new Chess().fen();
-      const plies = buildPlies(initialFen, verbose.map(move => move.san), BOOK_INDEX);
-      const last = plies[plies.length - 1];
-      const end = new Chess(last.afterFen);
-      openReviewGame({
-        headers,
-        plies,
-        finalFen: last.afterFen,
-        result: headers.Result || '*',
-        finalStatus: end.isGameOver() ? (end.isCheckmate() ? 'Checkmate' : 'Draw') : 'Game imported',
-        opening: last.openingName
-      }, 'Imported ' + plies.length + ' half-moves. Tap "Analyse game" to rate every move.');
+      const prepared = preparePgnGame(pgnText, 'Imported PGN');
+      openReviewGame(prepared, 'Imported ' + prepared.plies.length + ' half-moves. Tap “Analyse game” to rate every move.');
+      setPgnError('');
     } catch (error) {
       setImportedGame(null);
       setReviewEvals([]);
       setPgnError(error.message || 'Invalid PGN. Check the file and try again.');
     }
+  }
+
+  async function chessComRequest(url, accept = 'application/json') {
+    const response = await fetch(url, { headers: { Accept: accept, 'User-Agent': 'RoyalGambit/1.0 (public Chess.com game importer)' } });
+    if (response.status === 404) throw new Error('Chess.com could not find that profile or archive. Check the username.');
+    if (response.status === 429) throw new Error('Chess.com is rate-limiting requests. Please wait a little and try again.');
+    if (!response.ok) throw new Error('Chess.com API returned HTTP ' + response.status + '. Please try again later.');
+    return response.json();
+  }
+
+  async function connectChessCom() {
+    const username = chessComUsername.trim().replace(/^@/, '');
+    if (!username || !/^[a-zA-Z0-9_-]{2,25}$/.test(username)) {
+      setChessComError('Enter a valid Chess.com username.');
+      return;
+    }
+    setChessComLoading(true);
+    setChessComError('');
+    setChessComGames([]);
+    try {
+      const key = encodeURIComponent(username.toLowerCase());
+      const profile = await chessComRequest('https://api.chess.com/pub/player/' + key);
+      const archiveData = await chessComRequest('https://api.chess.com/pub/player/' + key + '/games/archives');
+      const archives = Array.isArray(archiveData.archives) ? [...archiveData.archives].reverse() : [];
+      setChessComProfile(profile);
+      setChessComArchives(archives);
+      setChessComUsername(profile.username || username);
+      await AsyncStorage.setItem('royalGambit.chessComUsername', profile.username || username);
+      if (!archives.length) {
+        setChessComSelectedArchive('');
+        setChessComGames([]);
+        setChessComError('Profile connected, but no public game archives were found.');
+        return;
+      }
+      await loadChessComArchive(archives[0], profile.username || username);
+    } catch (error) {
+      setChessComProfile(null);
+      setChessComArchives([]);
+      setChessComGames([]);
+      setChessComError(error.message || 'Could not connect to Chess.com. Check your connection and username.');
+    } finally {
+      setChessComLoading(false);
+    }
+  }
+
+  async function loadChessComArchive(archiveUrl, username = chessComProfile?.username || chessComUsername) {
+    if (!archiveUrl || !username) return;
+    const match = archiveUrl.match(/\/(\d{4})\/(\d{2})\/?$/);
+    if (!match) { setChessComError('Chess.com returned an invalid archive address.'); return; }
+    setChessComLoading(true);
+    setChessComError('');
+    setChessComSelectedArchive(archiveUrl);
+    setChessComGames([]);
+    setChessComShowAllGames(false);
+    try {
+      const data = await chessComRequest('https://api.chess.com/pub/player/' + encodeURIComponent(username.toLowerCase()) + '/games/' + match[1] + '/' + match[2]);
+      const games = Array.isArray(data.games) ? data.games.filter(game => game && game.pgn && (!game.rules || game.rules === 'chess')) : [];
+      setChessComGames(games.slice().reverse());
+      if (!games.length) setChessComError('No standard chess games with PGN were found in this month.');
+    } catch (error) {
+      setChessComError(error.message || 'Could not load this game archive.');
+    } finally {
+      setChessComLoading(false);
+    }
+  }
+
+  function openChessComGame(game) {
+    const id = game.uuid || game.url || String(game.end_time || 'game');
+    setChessComLoadingGame(id);
+    setChessComError('');
+    try {
+      const prepared = preparePgnGame(game.pgn, 'Chess.com · ' + (game.time_class || 'chess'));
+      openReviewGame(prepared, 'Chess.com game imported · ' + prepared.plies.length + ' half-moves. Run Stockfish to review it.');
+      setPgnText(game.pgn);
+      setChessComLoadingGame('');
+      setTab('Review');
+    } catch (error) {
+      setChessComLoadingGame('');
+      setChessComError('Could not prepare this game: ' + (error.message || 'Invalid PGN.'));
+    }
+  }
+
+  function chessComGameResult(game, username) {
+    const white = String(game.white?.username || '').toLowerCase() === String(username || '').toLowerCase();
+    const playerResult = white ? game.white?.result : game.black?.result;
+    if (playerResult === 'win') return 'WIN';
+    if (['checkmated', 'timeout', 'resigned', 'lose'].includes(playerResult)) return 'LOSS';
+    if (['agreed', 'repetition', 'stalemate', 'insufficient', '50move', 'timevsinsufficient'].includes(playerResult)) return 'DRAW';
+    return String(playerResult || 'GAME').replace(/_/g, ' ').toUpperCase();
   }
 
   function reviewCompletedGame() {
@@ -1019,6 +1125,59 @@ export default function App() {
                 </View>
                 <Text style={styles.helper}>Longer thinking time per move is more accurate but slower (about 0.3s, 0.7s or 1.5s per position on the local engine). Online mode is capped at depth 15.</Text>
               </View>
+              <View style={styles.chessComCard}>
+                <View style={styles.chessComHeading}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={styles.chessComEyebrow}>PUBLIC GAME LIBRARY</Text>
+                    <Text style={styles.sectionTitle}>Chess.com Connect</Text>
+                  </View>
+                  {chessComProfile && <Text style={styles.chessComConnected}>● CONNECTED</Text>}
+                </View>
+                <Text style={styles.helper}>Enter a Chess.com username to browse public game archives and send any game straight to Royal Gambit’s Stockfish review.</Text>
+                <View style={styles.chessComInputRow}>
+                  <TextInput value={chessComUsername} onChangeText={value => { setChessComUsername(value); setChessComError(''); }} placeholder="Chess.com username" placeholderTextColor="#82958A" autoCapitalize="none" autoCorrect={false} style={styles.chessComInput} editable={!chessComLoading} />
+                  <Pressable onPress={connectChessCom} disabled={chessComLoading} style={styles.chessComConnectButton}>
+                    {chessComLoading ? <ActivityIndicator color="#10271D" size="small" /> : <Text style={styles.chessComConnectText}>{chessComProfile ? 'Refresh' : 'Connect'}</Text>}
+                  </Pressable>
+                </View>
+                {chessComProfile && <View style={styles.chessComProfileRow}>
+                  <View style={styles.chessComAvatar}><Text style={styles.chessComAvatarText}>{String(chessComProfile.username || 'C').slice(0,1).toUpperCase()}</Text></View>
+                  <View style={{ flex: 1 }}><Text style={styles.chessComProfileName}>{chessComProfile.title ? chessComProfile.title + ' ' : ''}{chessComProfile.username}</Text><Text style={styles.helper}>{chessComArchives.length} monthly archives · public games only</Text></View>
+                  <Pressable onPress={() => { setChessComProfile(null); setChessComArchives([]); setChessComGames([]); setChessComSelectedArchive(''); AsyncStorage.removeItem('royalGambit.chessComUsername').catch(() => {}); }}><Text style={styles.chessComDisconnect}>Disconnect</Text></Pressable>
+                </View>}
+                {!!chessComArchives.length && <>
+                  <Text style={styles.chessComSubheading}>GAME ARCHIVES</Text>
+                  <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.chessComArchiveRow}>
+                    {chessComArchives.map(url => {
+                      const m = url.match(/\/(\d{4})\/(\d{2})\/?$/);
+                      const label = m ? new Date(Number(m[1]), Number(m[2])-1, 1).toLocaleDateString(undefined, { month: 'short', year: '2-digit' }) : 'Archive';
+                      return <Pressable key={url} onPress={() => loadChessComArchive(url)} disabled={chessComLoading} style={[styles.chessComArchiveChip, chessComSelectedArchive === url && styles.chessComArchiveChipActive]}><Text style={[styles.chessComArchiveText, chessComSelectedArchive === url && styles.chessComArchiveTextActive]}>{label}</Text></Pressable>;
+                    })}
+                  </ScrollView>
+                  <View style={styles.chessComFilterRow}>
+                    {['All', 'Rapid', 'Blitz', 'Bullet', 'Daily'].map(filter => <Pressable key={filter} onPress={() => setChessComFilter(filter)} style={[styles.chessComFilterChip, chessComFilter === filter && styles.chessComFilterChipActive]}><Text style={[styles.chessComFilterText, chessComFilter === filter && styles.chessComFilterTextActive]}>{filter}</Text></Pressable>)}
+                  </View>
+                  <Text style={styles.chessComSubheading}>{chessComGames.filter(game => chessComFilter === 'All' || String(game.time_class || '').toLowerCase() === chessComFilter.toLowerCase()).length} GAMES IN SELECTED MONTH</Text>
+                  {chessComLoading && <View style={styles.chessComLoadingRow}><ActivityIndicator color={COLORS.green} /><Text style={styles.helper}>Loading Chess.com archive…</Text></View>}
+                  {!chessComLoading && chessComGames.filter(game => chessComFilter === 'All' || String(game.time_class || '').toLowerCase() === chessComFilter.toLowerCase()).slice(0, chessComShowAllGames ? undefined : 50).map((game, index) => {
+                    const username = chessComProfile?.username || chessComUsername;
+                    const isWhite = String(game.white?.username || '').toLowerCase() === username.toLowerCase();
+                    const opponent = isWhite ? game.black : game.white;
+                    const result = chessComGameResult(game, username);
+                    const gameId = game.uuid || game.url || String(game.end_time || index);
+                    const date = game.end_time ? new Date(game.end_time * 1000).toLocaleDateString() : 'Date unavailable';
+                    return <Pressable key={gameId} onPress={() => openChessComGame(game)} disabled={!!chessComLoadingGame} style={styles.chessComGameRow}>
+                      <View style={styles.chessComGameMain}><Text style={styles.chessComOpponent}>{opponent?.username || 'Unknown opponent'}</Text><Text style={styles.helper}>{date} · {String(game.time_class || 'chess').toUpperCase()} · {isWhite ? 'White' : 'Black'} · {opponent?.rating || '—'} Elo</Text></View>
+                      <View style={styles.chessComGameRight}><Text style={[styles.chessComResult, result === 'WIN' ? styles.chessComWin : result === 'LOSS' ? styles.chessComLoss : styles.chessComDraw]}>{result}</Text>{chessComLoadingGame === gameId ? <ActivityIndicator color={COLORS.green} size="small" /> : <Text style={styles.chessComReviewLink}>Review ›</Text>}</View>
+                    </Pressable>;
+                  })}
+                  {!chessComLoading && chessComGames.filter(game => chessComFilter === 'All' || String(game.time_class || '').toLowerCase() === chessComFilter.toLowerCase()).length > 50 && <Pressable onPress={() => setChessComShowAllGames(value => !value)} style={styles.chessComMoreButton}><Text style={styles.chessComMoreText}>{chessComShowAllGames ? 'Show fewer games' : 'Show all ' + chessComGames.filter(game => chessComFilter === 'All' || String(game.time_class || '').toLowerCase() === chessComFilter.toLowerCase()).length + ' games'}</Text></Pressable>}
+                  {!chessComLoading && !chessComGames.length && <Text style={styles.helper}>No games to show in this archive.</Text>}
+                </>}
+                {!!chessComError && <Text style={styles.pgnError}>{chessComError}</Text>}
+                <Text style={styles.chessComFootnote}>Uses Chess.com’s public, read-only API. Private games and account-only data are not available. Chess.com archives may be cached for up to 12 hours. Royal Gambit is an independent app and is not affiliated with Chess.com.</Text>
+              </View>
+
               <View style={styles.pgnCard}>
                 <Text style={styles.sectionTitle}>Import a Chess.com game</Text>
                 <Text style={styles.helper}>Export your game from Chess.com as PGN, then select the .pgn file or paste its contents here.</Text>
@@ -1431,6 +1590,43 @@ const styles = StyleSheet.create({
   ratingChange: { fontSize: 16, fontWeight: '900' },
   ratingFootnote: { color: '#7f8da3', fontSize: 9, lineHeight: 14 },
   analysisCard: { width: '100%', backgroundColor: COLORS.panel2, borderRadius: 12, borderWidth: 1, borderColor: COLORS.line, padding: 12, gap: 6 },
+  chessComCard: { width: '100%', backgroundColor: '#10271D', borderWidth: 1, borderColor: '#3B6047', borderRadius: 16, padding: 14, gap: 11 },
+  chessComHeading: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  chessComEyebrow: { color: '#D9B66F', fontSize: 9, fontWeight: '900', letterSpacing: 1.4, marginBottom: 4 },
+  chessComConnected: { color: '#C4D99A', fontSize: 9, fontWeight: '900' },
+  chessComInputRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  chessComInput: { flex: 1, minWidth: 0, color: COLORS.text, backgroundColor: '#193629', borderWidth: 1, borderColor: '#42644C', borderRadius: 10, paddingHorizontal: 12, paddingVertical: 11, fontSize: 13 },
+  chessComConnectButton: { minWidth: 86, minHeight: 42, paddingHorizontal: 14, borderRadius: 10, backgroundColor: '#D9B66F', alignItems: 'center', justifyContent: 'center' },
+  chessComConnectText: { color: '#17251A', fontSize: 12, fontWeight: '900' },
+  chessComProfileRow: { flexDirection: 'row', alignItems: 'center', gap: 10, paddingVertical: 8, borderTopWidth: 1, borderTopColor: '#31513C' },
+  chessComAvatar: { width: 36, height: 36, borderRadius: 18, backgroundColor: '#D9B66F', alignItems: 'center', justifyContent: 'center' },
+  chessComAvatarText: { color: '#17251A', fontSize: 17, fontWeight: '900' },
+  chessComProfileName: { color: COLORS.text, fontSize: 13, fontWeight: '900' },
+  chessComDisconnect: { color: '#D9B66F', fontSize: 10, fontWeight: '800' },
+  chessComSubheading: { color: '#A7B5A8', fontSize: 9, fontWeight: '900', letterSpacing: 1, marginTop: 2 },
+  chessComArchiveRow: { gap: 7, paddingVertical: 2 },
+  chessComArchiveChip: { paddingHorizontal: 12, paddingVertical: 8, borderRadius: 9, backgroundColor: '#193629', borderWidth: 1, borderColor: '#34523D' },
+  chessComArchiveChipActive: { backgroundColor: '#D9B66F', borderColor: '#D9B66F' },
+  chessComArchiveText: { color: '#D7E2D8', fontSize: 10, fontWeight: '800' },
+  chessComArchiveTextActive: { color: '#17251A' },
+  chessComFilterRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6 },
+  chessComFilterChip: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 8, backgroundColor: '#193629', borderWidth: 1, borderColor: '#34523D' },
+  chessComFilterChipActive: { backgroundColor: '#294A36', borderColor: '#C4D99A' },
+  chessComFilterText: { color: '#B6C4B8', fontSize: 9, fontWeight: '800' },
+  chessComFilterTextActive: { color: '#C4D99A' },
+  chessComLoadingRow: { flexDirection: 'row', alignItems: 'center', gap: 9, paddingVertical: 10 },
+  chessComGameRow: { flexDirection: 'row', alignItems: 'center', gap: 8, paddingVertical: 11, paddingHorizontal: 10, backgroundColor: '#193629', borderRadius: 10, borderWidth: 1, borderColor: '#31513C' },
+  chessComGameMain: { flex: 1, gap: 4 },
+  chessComOpponent: { color: COLORS.text, fontSize: 12, fontWeight: '900' },
+  chessComGameRight: { alignItems: 'flex-end', gap: 5, minWidth: 52 },
+  chessComResult: { fontSize: 9, fontWeight: '900' },
+  chessComWin: { color: '#BFEA9C' },
+  chessComLoss: { color: '#F08B80' },
+  chessComDraw: { color: '#D9B66F' },
+  chessComReviewLink: { color: '#D9B66F', fontSize: 10, fontWeight: '900' },
+  chessComFootnote: { color: '#84988A', fontSize: 9, lineHeight: 14 },
+  chessComMoreButton: { alignItems: 'center', paddingVertical: 10, borderRadius: 9, backgroundColor: '#193629', borderWidth: 1, borderColor: '#42644C' },
+  chessComMoreText: { color: '#D9B66F', fontSize: 11, fontWeight: '900' },
   pgnCard: { width: '100%', backgroundColor: COLORS.panel, borderWidth: 1, borderColor: COLORS.line, borderRadius: 14, padding: 14, gap: 10 },
   pgnInput: { minHeight: 116, maxHeight: 190, color: COLORS.text, backgroundColor: COLORS.panel2, borderWidth: 1, borderColor: COLORS.line, borderRadius: 10, padding: 11, fontSize: 11 },
   pgnError: { color: '#ff9999', fontSize: 11, lineHeight: 16 },
