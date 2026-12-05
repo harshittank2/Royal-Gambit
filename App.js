@@ -7,7 +7,7 @@ import { Chess } from 'chess.js';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
-import Stockfish from 'dawikk-stockfish';
+import { analyzeFen, analyzeForReview, getStockfishMove } from './stockfishEngine';
 import { BAD_CLASSES, CLASS_META, KEY_CLASSES, blendHex, buildBookIndex, buildPlies, classifyGame, engineResultToEval, formatEval, formatSanLine, terminalEval, uciLineToSan, uciToSan, whiteWinPercent } from './reviewLogic';
 import { AnalysisProgress, BoardOverlay, EvalBar, EvalGraph, PlayerBar, ReviewControls, ReviewCoach, ReviewMoveList, ReviewSummary } from './ReviewComponents';
 
@@ -123,134 +123,6 @@ function chooseLocalMove(fen, level) {
     }
   }
   return bestMove;
-}
-
-let localEngineInit = null;
-let localEngineQueue = Promise.resolve();
-let localEngineReady = false;
-
-function waitForUciMessage(target, timeoutMs = 8000) {
-  return new Promise((resolve, reject) => {
-    let done = false;
-    const finish = (err) => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      unsubscribe();
-      if (err) reject(err); else resolve(true);
-    };
-    const timer = setTimeout(() => finish(new Error('Local Stockfish did not respond with ' + target)), timeoutMs);
-    const unsubscribe = Stockfish.addMessageListener(message => {
-      const line = String(message && (message.line || message.message || message));
-      if (line.trim() === target || line.includes(target)) finish();
-    });
-  });
-}
-
-async function sendUciAndWait(command, target, timeoutMs = 8000) {
-  const waiting = waitForUciMessage(target, timeoutMs);
-  await Stockfish.sendCommand(command);
-  await waiting;
-}
-
-async function ensureLocalEngineReady() {
-  if (!localEngineInit) {
-    localEngineInit = (async () => {
-      Stockfish.setConfig({
-        throttling: { analysisInterval: 150, messageInterval: 100 },
-        events: { emitMessage: true, emitAnalysis: true, emitBestMove: true }
-      });
-      const ok = await Stockfish.init();
-      if (ok === false) throw new Error('Local Stockfish initialization failed');
-      await sendUciAndWait('uci', 'uciok');
-      await sendUciAndWait('isready', 'readyok');
-      localEngineReady = true;
-      return true;
-    })().catch(error => { localEngineInit = null; throw error; });
-  }
-  return localEngineInit;
-}
-
-// All scores are returned from WHITE's point of view (pawns for `evaluation`, mate
-// distance positive when White mates). `lines` holds one entry per MultiPV line.
-async function analyzeLocalFen(fen, depth, multipv = 1) {
-  localEngineQueue = localEngineQueue.catch(() => {}).then(async () => {
-    await ensureLocalEngineReady();
-    return new Promise(async (resolve, reject) => {
-      const sign = (fen.split(' ')[1] || 'w') === 'b' ? -1 : 1; // Stockfish reports from the side to move
-      const lines = {};
-      let settled = false;
-      const finish = (error, value) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        unsubscribe();
-        if (error) reject(error); else resolve(value);
-      };
-      const timer = setTimeout(() => finish(new Error('Local Stockfish analysis timed out')), 45000);
-      const unsubscribe = Stockfish.addMessageListener(message => {
-        const line = String(message && (message.line || message.message || message)).trim();
-        const cp = line.match(/\bscore\s+cp\s+(-?\d+)/i);
-        const mate = line.match(/\bscore\s+mate\s+(-?\d+)/i);
-        if ((cp || mate) && !/\b(lowerbound|upperbound)\b/i.test(line)) {
-          const index = Number((line.match(/\bmultipv\s+(\d+)/i) || [])[1] || 1);
-          const entry = lines[index] || (lines[index] = { evaluation: 0, mate: null, continuation: '', depth });
-          const d = line.match(/\bdepth\s+(\d+)/i);
-          const pv = line.match(/\bpv\s+(.+)$/i);
-          if (d) entry.depth = Number(d[1]);
-          if (cp) { entry.evaluation = sign * Number(cp[1]) / 100; entry.mate = null; }
-          if (mate) entry.mate = sign * Number(mate[1]);
-          if (pv) entry.continuation = pv[1].trim();
-        }
-        const best = line.match(/\bbestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)/i);
-        if (best || /\bbestmove\b/i.test(line)) {
-          // "bestmove (none)" means the position has no legal move: answer at once instead of timing out.
-          const ordered = Object.keys(lines).map(Number).sort((a, b) => a - b).map(key => lines[key]);
-          const primary = ordered[0] || { evaluation: 0, mate: null, continuation: '', depth };
-          finish(null, { ...primary, bestmove: best ? best[1] : '', engine: 'Local Stockfish', lines: ordered });
-        }
-      });
-      try {
-        await Stockfish.sendCommand('setoption name MultiPV value ' + Math.max(1, multipv));
-        await sendUciAndWait('isready', 'readyok');
-        await Stockfish.sendCommand('position fen ' + fen);
-        await Stockfish.sendCommand('go depth ' + depth);
-      } catch (error) { finish(error); }
-    });
-  });
-  return localEngineQueue;
-}
-
-async function analyzeOnlineFen(fen, depth) {
-  // The public API accepts depths up to 15.
-  const url = 'https://stockfish.online/api/s/v2.php?fen=' + encodeURIComponent(fen) + '&depth=' + Math.min(15, depth);
-  const response = await fetch(url);
-  if (!response.ok) throw new Error('Online Stockfish service unavailable');
-  const data = await response.json();
-  if (data.success === false) throw new Error(data.error || 'Online Stockfish analysis failed');
-  const raw = String(data.bestmove || data.bestMove || '');
-  const match = raw.match(/bestmove\s+([a-h][1-8][a-h][1-8][qrbn]?)/i) || raw.match(/^([a-h][1-8][a-h][1-8][qrbn]?)/i);
-  return { evaluation: Number(data.evaluation || 0), mate: data.mate, bestmove: match ? match[1] : raw, continuation: data.continuation || '', depth: data.depth || depth, engine: 'Online Stockfish', lines: [] };
-}
-
-async function analyzeFen(fen, depth, mode, multipv = 1) {
-  if (mode === 'Online only') return analyzeOnlineFen(fen, depth);
-  try {
-    return await analyzeLocalFen(fen, depth, multipv);
-  } catch (error) {
-    if (mode === 'Local only') throw error;
-    return analyzeOnlineFen(fen, depth);
-  }
-}
-
-async function getStockfishMove(fen, level, mode) {
-  const depth = level === 'Hard' ? 14 : level === 'Medium' ? 10 : 6;
-  const data = await analyzeFen(fen, depth, mode);
-  const raw = String(data.bestmove || '');
-  const match = raw.match(/([a-h][1-8][a-h][1-8][qrbn]?)/i);
-  if (!match) throw new Error('No legal engine move returned');
-  const uci = match[1];
-  return { from: uci.slice(0, 2), to: uci.slice(2, 4), promotion: uci[4] || 'q' };
 }
 
 export default function App() {
@@ -585,26 +457,10 @@ export default function App() {
         const fen = i === 0 ? plies[0].fen : plies[i - 1].afterFen;
         let evaluation = terminalEval(fen); // mate / draw positions need no engine
         if (!evaluation) {
-          let raw = null;
-          let lastError = null;
-          for (let attempt = 0; attempt < 2 && !raw; attempt += 1) {
-            try {
-              if (mode === 'Online only') {
-                raw = await analyzeOnlineFen(fen, depth);
-              } else {
-                try {
-                  raw = await analyzeLocalFen(fen, depth, 2); // 2 lines lets the review spot "only moves"
-                } catch (localError) {
-                  if (mode === 'Local only') throw localError;
-                  mode = 'Online only'; // local engine is unavailable: stay online for the rest of the review
-                  raw = await analyzeOnlineFen(fen, depth);
-                }
-              }
-            } catch (error) {
-              lastError = error;
-            }
-          }
-          if (!raw) throw lastError || new Error('Stockfish analysis failed.');
+          // analyzeForReview retries with longer searches and only trusts a real score
+          const result = await analyzeForReview(fen, depth, mode, 2); // 2 lines lets the review spot "only moves"
+          mode = result.mode;
+          const raw = result.raw;
           evaluation = engineResultToEval(raw);
         }
         if (cancelled()) break;
@@ -1155,13 +1011,13 @@ export default function App() {
                 <Text style={styles.helper}>{engineMode === 'Auto' ? 'Local Stockfish first; online Stockfish is the fallback.' : engineMode === 'Local only' ? 'Runs Stockfish on this phone. Internet is not required.' : 'Uses the online Stockfish service and requires internet.'}</Text>
                 <Text style={styles.helper}>Analysis depth</Text>
                 <View style={styles.engineModeRow}>
-                  {[{ label: 'Quick', value: 8 }, { label: 'Standard', value: 12 }, { label: 'Deep', value: 16 }].map(option => (
+                  {[{ label: 'Quick', value: 8, note: '~0.3s' }, { label: 'Standard', value: 12, note: '~0.7s' }, { label: 'Deep', value: 16, note: '~1.5s' }].map(option => (
                     <Pressable key={option.value} onPress={() => setReviewDepth(option.value)} style={[styles.engineModeButton, reviewDepth === option.value && styles.engineModeButtonActive]}>
-                      <Text style={[styles.engineModeText, reviewDepth === option.value && styles.engineModeTextActive]}>{option.label} · {option.value}</Text>
+                      <Text style={[styles.engineModeText, reviewDepth === option.value && styles.engineModeTextActive]}>{option.label} · {option.note}</Text>
                     </Pressable>
                   ))}
                 </View>
-                <Text style={styles.helper}>Deeper analysis is more accurate but slower. Online mode is capped at depth 15.</Text>
+                <Text style={styles.helper}>Longer thinking time per move is more accurate but slower (about 0.3s, 0.7s or 1.5s per position on the local engine). Online mode is capped at depth 15.</Text>
               </View>
               <View style={styles.pgnCard}>
                 <Text style={styles.sectionTitle}>Import a Chess.com game</Text>
